@@ -15,6 +15,8 @@ class TrainConfig:
     num_instances: int = 4
     rollout_steps: int = 2_048
     updates: int = 50
+    ppo_epochs: int = 4
+    minibatch_size: int = 256
     gamma: float = 0.99
     gae_lambda: float = 0.95
     clip_coef: float = 0.2

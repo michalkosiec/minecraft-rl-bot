@@ -49,6 +49,12 @@ def _save_checkpoint(model: nn.Module, update_idx: int, output_dir: Path) -> Non
     torch.save(model.state_dict(), checkpoint_path)
 
 
+def _iterate_minibatches(batch_size: int, minibatch_size: int) -> np.ndarray:
+    indices = np.random.permutation(batch_size)
+    for start in range(0, batch_size, minibatch_size):
+        yield indices[start : start + minibatch_size]
+
+
 def train_ppo(
     train_config: TrainConfig,
     env_config: EnvConfig,
@@ -118,24 +124,42 @@ def train_ppo(
             returns_tensor = torch.from_numpy(batch.returns).to(device=device)
             advantages_tensor = torch.from_numpy(adv).to(device=device)
 
-            logits, values = model(obs_tensor)
-            dist = torch.distributions.Categorical(logits=logits)
-            new_logprobs = dist.log_prob(actions_tensor)
-            entropy = dist.entropy().mean()
+            batch_size = obs_tensor.shape[0]
+            minibatch_size = min(train_config.minibatch_size, batch_size)
 
-            ratio = torch.exp(new_logprobs - old_logprobs_tensor)
-            clipped_ratio = torch.clamp(
-                ratio,
-                1.0 - train_config.clip_coef,
-                1.0 + train_config.clip_coef,
-            )
-            policy_loss = -torch.min(ratio * advantages_tensor, clipped_ratio * advantages_tensor).mean()
-            value_loss = nn.functional.mse_loss(values, returns_tensor)
-            loss = policy_loss + train_config.value_coef * value_loss - train_config.entropy_coef * entropy
+            for _epoch in range(train_config.ppo_epochs):
+                for mb_idx in _iterate_minibatches(batch_size, minibatch_size):
+                    mb_obs = obs_tensor[mb_idx]
+                    mb_actions = actions_tensor[mb_idx]
+                    mb_old_logprobs = old_logprobs_tensor[mb_idx]
+                    mb_returns = returns_tensor[mb_idx]
+                    mb_advantages = advantages_tensor[mb_idx]
 
-            optimizer.zero_grad()
-            loss.backward()
-            optimizer.step()
+                    logits, values = model(mb_obs)
+                    dist = torch.distributions.Categorical(logits=logits)
+                    new_logprobs = dist.log_prob(mb_actions)
+                    entropy = dist.entropy().mean()
+
+                    ratio = torch.exp(new_logprobs - mb_old_logprobs)
+                    clipped_ratio = torch.clamp(
+                        ratio,
+                        1.0 - train_config.clip_coef,
+                        1.0 + train_config.clip_coef,
+                    )
+                    policy_loss = -torch.min(
+                        ratio * mb_advantages,
+                        clipped_ratio * mb_advantages,
+                    ).mean()
+                    value_loss = nn.functional.mse_loss(values, mb_returns)
+                    loss = (
+                        policy_loss
+                        + train_config.value_coef * value_loss
+                        - train_config.entropy_coef * entropy
+                    )
+
+                    optimizer.zero_grad()
+                    loss.backward()
+                    optimizer.step()
 
             if (update + 1) % train_config.save_every == 0:
                 _save_checkpoint(model, update + 1, Path(checkpoint_dir))
